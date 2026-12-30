@@ -9,6 +9,8 @@ from sklearn.cluster import MiniBatchKMeans
 from torch.utils.data import DataLoader, ConcatDataset
 from functools import partial
 
+from arcad_training import add_split_options
+from hf_split_dataset import HFSplitDataset
 from dataset import (
     RealIADDataset, MANTADataset, MVTecDataset, VisADataset,
     AnomalyDataset, get_data_transforms,
@@ -130,6 +132,10 @@ def build_datasets(args, data_transform, gt_transform):
 
     Driven by --dataset when set; otherwise falls back to the active
     commented block below (manual comment-switch mode)."""
+    if args.split_dir is not None:
+        return [HFSplitDataset(args.data_path, item, data_transform, gt_transform,
+                               'labeled', args.dataset, args.split_dir) for item in args.item_list]
+
     datasets = []
 
     if args.dataset == 'manta':
@@ -170,10 +176,10 @@ def build_datasets(args, data_transform, gt_transform):
 
 
 DATASET_CONFIG = {
-    'manta':   dict(data_path='/home/hanningning/AD/MANTA_CD',      save_dir='./MANTA_init_files800',     num_prototypes=800),
-    'mvtec':   dict(data_path='/home/hanningning/AD/mvtec_CD',      save_dir='./MVTec_init_files800',    num_prototypes=800),
-    'visa':    dict(data_path='/home/hanningning/AD/VisA_CD',       save_dir='./VisA_S3_init_files500',  num_prototypes=500),
-    'realiad': dict(data_path='/home/hanningning/AD/Real-IAD_CD',   save_dir='./RealIAD_init_files500', num_prototypes=500),
+    'manta':   dict(data_path='./data/MANTA',      save_dir='./MANTA_init_files800',     num_prototypes=800),
+    'mvtec':   dict(data_path='./data/mvtec',      save_dir='./MVTec_init_files800',    num_prototypes=800),
+    'visa':    dict(data_path='./data/VisA_seed3',       save_dir='./VisA_S3_init_files500',  num_prototypes=500),
+    'realiad': dict(data_path='./data/Real-IAD_Data',   save_dir='./RealIAD_init_files500', num_prototypes=500),
 }
 
 ITEM_LISTS = {
@@ -225,9 +231,10 @@ if __name__ == '__main__':
     # --dataset selects everything (paths, K, item list, dataset class) at once.
     # Leave unset to use the manual comment-switch fallback in build_datasets().
     parser.add_argument('--dataset', type=str, default=None, choices=['mvtec', 'visa', 'manta', 'realiad'])
-    parser.add_argument('--data_path', type=str, default='/home/hanningning/AD/VisA_CD')
-    parser.add_argument('--save_dir', type=str, default='./VisA_S3_init_files500')
-    parser.add_argument('--num_prototypes', type=int, default=500)
+    parser.add_argument('--data_path', type=str)
+    parser.add_argument('--save_dir', type=str)
+    parser.add_argument('--num_prototypes', type=int)
+    add_split_options(parser, split_dir=argparse.SUPPRESS)
 
     # Concatenated mode (default) -> single prototypes_init.pth used by arcad training.
     # Add --separate_classes to emit one file per class instead.
@@ -236,11 +243,15 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
 
-    if args.dataset is not None:
-        cfg = DATASET_CONFIG[args.dataset]
-        args.data_path = cfg['data_path']
-        args.save_dir = cfg['save_dir']
-        args.num_prototypes = cfg['num_prototypes']
-        args.item_list = ITEM_LISTS[args.dataset]
+    name = args.dataset or 'visa'
+    cfg = DATASET_CONFIG[name]
+    for key, value in cfg.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+    args.item_list = ITEM_LISTS[name]
+    if not hasattr(args, 'split_dir'):
+        args.split_dir = None if name == 'visa' else './splits'
+    if args.dataset is None and args.split_dir is not None:
+        parser.error('--split_dir requires --dataset')
 
     run(args)

@@ -14,7 +14,9 @@ from sklearn.cluster import KMeans
 from torch.utils.data import DataLoader, ConcatDataset
 from torch.nn.init import trunc_normal_
 
+from arcad_training import add_training_options, get_train_mask_transform, masked_real_anomaly_loss, save_weights
 from dataset import VisADataset, AnomalyDataset, get_data_transforms
+from hf_split_dataset import HFSplitDataset
 from models import vit_encoder
 from models.uad import ViTill
 from models.vision_transformer import Block as VitBlock, bMlp, LinearAttention2
@@ -73,7 +75,7 @@ class BottleneckPrototypeLearner(nn.Module):
     """SPM: vMF prototype modeling on the hypersphere with Sinkhorn assignment."""
     def __init__(self, feature_dim, num_prototypes=50, num_special_tokens=5,
                  temperature=0.1, momentum=0.99, epsilon=0.05, sinkhorn_iterations=3,
-                 noise_std=0.015, cluster_mode='sinkhorn'):
+                 noise_std=0.015, cluster_mode='sinkhorn', num_candidates=5):
         super().__init__()
         self.num_special_tokens = num_special_tokens
         self.K = num_prototypes
@@ -83,6 +85,7 @@ class BottleneckPrototypeLearner(nn.Module):
         self.momentum = momentum
         self.noise_std = noise_std
         self.cluster_mode = cluster_mode
+        self.num_candidates = num_candidates
 
         self.register_buffer("prototypes", torch.zeros(num_prototypes, feature_dim))
         self.is_initialized = False
@@ -117,7 +120,7 @@ class BottleneckPrototypeLearner(nn.Module):
         Input:  x [N, C] normalized anchors (real normal features).
         Output: x_aug [N, C] low-likelihood synthetic anomalies, normalized.
         """
-        K = 50  # candidates per anchor
+        K = self.num_candidates  # candidates per anchor
         N, C = x.shape
         x_expanded = x.unsqueeze(1).expand(N, K, C)
 
@@ -241,32 +244,41 @@ def setup_seed(seed):
 def train(item_list):
     setup_seed(1)
 
-    total_iters = 10000
+    total_iters = args.iters
     batch_size = 16
     image_size = 448
     crop_size = 392
 
     data_transform, gt_transform = get_data_transforms(image_size, crop_size)
+    train_gt_transform = get_train_mask_transform(
+        image_size, crop_size, gt_transform, args.train_mask_interpolation)
+    root_path = args.data_path
+    split_dir = args.split_dir
 
     train_data_list_label = []
     test_data_list = []
 
-    for i, item in enumerate(item_list):
-        root_path = args.data_path
-        train_path = os.path.join(args.data_path, item, 'train')
-        test_path = os.path.join(args.data_path, item)
-        label_path = os.path.join(train_path)
+    for item in item_list:
         # label convention: 0 = normal, 1 = anomaly
-        train_data_label = AnomalyDataset(root_dir=label_path, transform=data_transform, mask_transform=gt_transform)
-        test_data = VisADataset(root=test_path, transform=data_transform, gt_transform=gt_transform, phase="test")
+        if split_dir is not None:
+            train_data_label = HFSplitDataset(
+                root_path, item, data_transform, train_gt_transform, 'labeled', 'visa', split_dir)
+            test_data = HFSplitDataset(
+                root_path, item, data_transform, gt_transform, 'test', 'visa', split_dir)
+        else:
+            item_root = os.path.join(root_path, item)
+            train_data_label = AnomalyDataset(
+                os.path.join(item_root, 'train'), data_transform, train_gt_transform)
+            test_data = VisADataset(item_root, data_transform, gt_transform, 'test')
 
         train_data_list_label.append(train_data_label)
         test_data_list.append(test_data)
 
     print_fn(f"Concatenating {len(train_data_list_label)} datasets...")
+    print_fn(f"Split source: {split_dir if split_dir is not None else 'dataset-native layout'}")
     combined_train_dataset = ConcatDataset(train_data_list_label)
 
-    train_dataloader_label = DataLoader(combined_train_dataset, batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True)
+    train_dataloader_label = DataLoader(combined_train_dataset, batch_size=batch_size, shuffle=True, num_workers=args.num_workers, drop_last=True)
 
     encoder_name = 'dinov2reg_vit_base_14'
 
@@ -308,10 +320,12 @@ def train(item_list):
 
     learner = BottleneckPrototypeLearner(
         feature_dim=embed_dim,
-        num_prototypes=500,
+        num_prototypes=args.num_prototypes,
         num_special_tokens=num_special_tokens,
-        noise_std=0.015,
-        cluster_mode=args.cluster_mode
+        temperature=args.tau,
+        noise_std=args.noise_std,
+        cluster_mode=args.cluster_mode,
+        num_candidates=args.num_candidates
     ).to(device)
     discriminator = Discriminator(in_planes=embed_dim).to(device)
 
@@ -334,17 +348,19 @@ def train(item_list):
 
     # alpha=0.75 with flipped labels keeps the original per-class weights:
     # normal(target 0) -> 1-0.75=0.25, anomaly/synthetic(target 1) -> 0.75
-    criterion_cls = BinaryFocalLoss(alpha=0.75, gamma=2.0).to(device)
+    criterion_cls = BinaryFocalLoss(alpha=args.focal_alpha, gamma=args.focal_gamma).to(device)
 
     proto_init_path = args.proto_path
     if os.path.exists(proto_init_path):
         print_fn(f"Found pre-calculated prototypes at {proto_init_path}. Loading...")
         loaded_protos = torch.load(proto_init_path, map_location=device)
+        if loaded_protos.shape != learner.prototypes.shape:
+            raise ValueError(f"Expected prototypes of shape {learner.prototypes.shape}, got {loaded_protos.shape}")
         learner.prototypes.data.copy_(loaded_protos)
         learner.is_initialized = True
         print_fn("Prototypes loaded successfully!")
     else:
-        print_fn("Pre-calculated prototypes NOT found. Fallback to online K-Means initialization (Slow & Small sample)...")
+        raise FileNotFoundError(f"Missing initial prototype file: {proto_init_path}. Pass --proto_path.")
 
     print_fn("Initialization done. Starting training loop...")
 
@@ -405,19 +421,10 @@ def train(item_list):
             # --- Part 2: real anomalies (discriminator) + DGC calibration ---
             if len(anom_indices) > 0:
                 blk_anom = blk[anom_indices]
-                blk_spatial_anom = blk_anom[:, num_special_tokens:, :]
-
-                B_a, N_a, C_a = blk_spatial_anom.shape
-                x_flat_anom = blk_spatial_anom.reshape(-1, C_a)
-                x_flat_anom = F.normalize(x_flat_anom, dim=1)
-
-                # discriminator: real anomaly features -> target 1
-                scores_anom_real = discriminator(x_flat_anom)
-                loss_anom_real = criterion_cls(scores_anom_real, torch.ones_like(scores_anom_real))
-                loss_cls = loss_cls + loss_anom_real
-
-                blk_anom = blk[anom_indices]
                 mask_anom = mask[anom_indices]
+                # discriminator: real anomaly features -> target 1
+                loss_cls = loss_cls + masked_real_anomaly_loss(
+                    blk_anom[:, num_special_tokens:, :], mask_anom, discriminator, criterion_cls)
 
                 # DGC contrastive calibration
                 if current_batch_z_syn is None:
@@ -437,21 +444,19 @@ def train(item_list):
             loss_list.append(loss.item())
             lr_scheduler.step()
 
-            if (it + 1) % total_iters == 0:
-                torch.save(model.state_dict(), os.path.join(args.save_dir, args.save_name, 'model.pth'))
+            if (it + 1) % 1000 == 0 or it + 1 == total_iters:
+                save_weights(args, it + 1, model, discriminator, learner)
 
+            if (it + 1) % total_iters == 0:
+                save_path_dir = os.path.join(args.save_dir, args.save_name)
                 csv_rows = []
                 csv_header = ['Category', 'I-AUROC', 'I-AP', 'I-F1', 'P-AUROC', 'P-AP', 'P-F1', 'P-AUPRO']
-                save_path_dir = os.path.join(args.save_dir, args.save_name)
-                if not os.path.exists(save_path_dir):
-                    os.makedirs(save_path_dir)
-
                 auroc_sp_list, ap_sp_list, f1_sp_list = [], [], []
                 auroc_px_list, ap_px_list, f1_px_list, aupro_px_list = [], [], [], []
 
                 for item, test_data in zip(item_list, test_data_list):
                     test_dataloader = torch.utils.data.DataLoader(test_data, batch_size=batch_size, shuffle=False,
-                                                                  num_workers=4)
+                                                                  num_workers=args.num_workers)
 
                     results = evaluation_batch(model, test_dataloader, device, max_ratio=0.01, resize_mask=256)
                     auroc_sp, ap_sp, f1_sp, auroc_px, ap_px, f1_px, aupro_px = results
@@ -507,11 +512,12 @@ if __name__ == '__main__':
     os.environ['CUDA_LAUNCH_BLOCKING'] = "1"
 
     parser = argparse.ArgumentParser(description='')
-    parser.add_argument('--data_path', type=str, default='/home/hanningning/AD/VisA_CD')
+    parser.add_argument('--data_path', type=str, default='./data/VisA_seed3')
     parser.add_argument('--save_dir', type=str, default='./saved_results')
-    parser.add_argument('--save_name', type=str,
-                        default='vitill_uni_simplesnet_discriminator_focal')
+    parser.add_argument('--save_name', type=str, default='arcad_visa_mask')
     parser.add_argument('--cluster_mode', type=str, default='sinkhorn')
+    add_training_options(parser, split_dir=None)
+    parser.add_argument('--num_prototypes', type=int, default=500)
     parser.add_argument('--proto_path', type=str, default='./VisA_S3_init_files500/prototypes_init.pth',
                         )
     args = parser.parse_args()
