@@ -175,6 +175,7 @@ def build_datasets(args, data_transform, gt_transform):
     return datasets
 
 
+# Default prototype counts: 800 for MVTec-AD and MANTA, 500 for VisA and Real-IAD.
 DATASET_CONFIG = {
     'manta':   dict(data_path='./data/MANTA',      save_dir='./MANTA_init_files800',     num_prototypes=800),
     'mvtec':   dict(data_path='./data/mvtec',      save_dir='./MVTec_init_files800',    num_prototypes=800),

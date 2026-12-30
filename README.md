@@ -10,8 +10,9 @@
 </div>
 
 ## 🔔 News
-- **2026-07**: Code and **data-split JSONs** for MVTec-AD / VisA / Real-IAD / MANTA are released.
-- ArcAD is accepted to **ECCV 2026**.
+- **2026-12** — Fixed several issues in the code.
+- **2026-07** — Code and **data-split JSONs** for MVTec-AD / VisA / Real-IAD / MANTA are released.
+- **2026-06** — ArcAD is accepted to **ECCV 2026**.
 
 ## 📖 Introduction
 
@@ -145,39 +146,43 @@ It contains 38 categories and over 130K object-level images.
 
 ## 🚀 Usage
 
-Training and evaluation run in the same script (the model is evaluated on the test set every `eval_freq` iterations and at the end). Each dataset has its own entry-point script.
+Each script trains one model across all categories of a dataset and evaluates it on the test set after training.
+
+Run both steps from the repository root with the same `--data_path`. Place the [public split JSONs](https://huggingface.co/datasets/nnh1012/ArcAD_Cold-start_Data_Splits) in `./splits/<dataset>/` (e.g. `./splits/mvtec/bottle.json`).
+
+MVTec-AD, Real-IAD and MANTA read `./splits` by default. The VisA commands use the prepared `VisA_seed3` directory. For the original VisA layout, point `--data_path` to the original dataset and add `--split_dir ./splits` in both steps.
 
 ### Step 1 — Generate prototypes (once per dataset)
 
-Prototypes are K-means centers of the normal-sample bottleneck features, used to initialize SPM. A single generator handles all datasets via `--dataset`:
+Choose the command for your dataset. The generator clusters normal patch features with K-means to initialize SPM.
 
 ```bash
-python gen_protos.py --dataset mvtec
-python gen_protos.py --dataset visa
-python gen_protos.py --dataset manta
-python gen_protos.py --dataset realiad
+python gen_protos.py --dataset mvtec --data_path /path/to/mvtec
+python gen_protos.py --dataset visa --data_path /path/to/VisA_seed3
+python gen_protos.py --dataset realiad --data_path /path/to/Real-IAD_Data
+python gen_protos.py --dataset manta --data_path /path/to/MANTA_CD
 ```
 
-This writes `prototypes_init.pth` into the dataset's init directory. The number of prototypes `K` defaults to **500** (override with `--num_prototypes N`). Set the GPU with `GEN_DEV=cuda:N` if needed.
+The generator saves `prototypes_init.pth` in the dataset's initialization directory. Set the GPU with `GEN_DEV=cuda:N` if needed.
 
-> **Single-class setting:** pass `--separate_classes` to emit one prototype file per category (`prototypes_init_<category>.pth`) instead of a single global file.
+> **Single-class setting:** Pass `--separate_classes` to generate one prototype file per category (`prototypes_init_<category>.pth`).
 
 ### Step 2 — Train + evaluate
 
 ```bash
 # MVTec-AD
 python arcad_mvtec_uni.py \
-    --data_path /path/to/mvtec_CD \
+    --data_path /path/to/mvtec \
     --save_name arcad_mvtec
 
 # VisA
 python arcad_visa_uni.py \
-    --data_path /path/to/VisA_CD \
+    --data_path /path/to/VisA_seed3 \
     --save_name arcad_visa
 
 # Real-IAD
 python arcad_realiad_uni.py \
-    --data_path /path/to/Real-IAD_CD \
+    --data_path /path/to/Real-IAD_Data \
     --save_name arcad_realiad
 
 # MANTA
@@ -186,7 +191,7 @@ python arcad_manta_uni.py \
     --save_name arcad_manta
 ```
 
-Each script points to the prototype file generated in Step 1 by default; override the path with `--proto_path` if you placed it elsewhere.
+Each script loads the prototype file generated in Step 1. Use `--proto_path` if you saved it elsewhere.
 
 Results, checkpoints, and logs are saved under `saved_results/<save_name>/`:
 - `results.csv` — per-category + `Mean` metrics
